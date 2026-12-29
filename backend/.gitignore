@@ -1,2 +1,11 @@
 node_modules
 .env
+.wwebjs_auth
+.wwebjs_cache
+*.log
+coverage
+.wwebjs_auth
+.wwebjs_cache
+*.log
+coverage
+instructions.md
