@@ -69,8 +69,18 @@ export const patchComplaintSchema = z
     victimDetails: z
       .object({
         name: z.string().trim().max(120).nullable().optional(),
+        contactPhone: z.string().trim().max(30).nullable().optional(),
         state: z.string().trim().max(80).nullable().optional(),
         email: z.string().trim().email().max(254).nullable().optional(),
+      })
+      .strict()
+      .optional(),
+    suspectDetails: z
+      .object({
+        phone: z.string().trim().max(40).nullable().optional(),
+        email: z.string().trim().email().max(254).nullable().optional(),
+        url: z.string().trim().max(500).nullable().optional(),
+        platform: z.string().trim().max(120).nullable().optional(),
       })
       .strict()
       .optional(),

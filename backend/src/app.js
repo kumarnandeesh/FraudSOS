@@ -8,14 +8,14 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 
 /**
  * Create the Express application without starting WhatsApp or listening on a port.
- *
- * @param {{
- *   config: ReturnType<import('./config/env.js').loadConfig>,
- *   whatsappService?: object|null,
- *   dbReadyFn?: () => boolean
- * }} options
  */
-export function createApp({ config, whatsappService = null, dbReadyFn = undefined }) {
+export function createApp({
+  config,
+  whatsappService = null,
+  groqService = null,
+  pdfService = null,
+  dbReadyFn = undefined,
+}) {
   const app = express();
 
   app.disable('x-powered-by');
@@ -58,7 +58,10 @@ export function createApp({ config, whatsappService = null, dbReadyFn = undefine
     app.use(morgan('combined'));
   }
 
-  app.use('/api/v1', createApiRouter({ config, whatsappService, dbReadyFn }));
+  app.use(
+    '/api/v1',
+    createApiRouter({ config, whatsappService, groqService, pdfService, dbReadyFn })
+  );
 
   app.use(notFoundHandler);
   app.use(errorHandler);

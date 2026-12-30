@@ -2,11 +2,16 @@ import pkg from 'whatsapp-web.js';
 import qrcode from 'qrcode-terminal';
 import { normalizePhoneNumber, redactPhone } from '../utils/phone.js';
 import { UserMessageQueue } from '../utils/messageQueue.js';
-import { Message } from '../models/Message.js';
+import {
+  baseMimeType,
+  decodeBase64Strict,
+  validateAudioBuffer,
+  validateImageBuffer,
+} from '../utils/media.js';
 
-const { Client, LocalAuth } = pkg;
+const { Client, LocalAuth, MessageMedia } = pkg;
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_MSGS_PER_SENDER_PER_MIN = 20;
 
 export class WhatsAppService {
   /**
@@ -21,6 +26,7 @@ export class WhatsAppService {
     this.agentService = agentService;
     this.clientFactory = clientFactory;
     this.queue = new UserMessageQueue();
+    this.rateBuckets = new Map(); // userPhone -> timestamp[]
     this.client = null;
     this.state = {
       initialized: false,
@@ -32,8 +38,21 @@ export class WhatsAppService {
   }
 
   /**
-   * Initialize and start a single WhatsApp Web client instance.
+   * Simple per-sender sliding-window rate limiter.
    */
+  #isRateLimited(userPhone) {
+    const now = Date.now();
+    const windowMs = 60_000;
+    const recent = (this.rateBuckets.get(userPhone) || []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= MAX_MSGS_PER_SENDER_PER_MIN) {
+      this.rateBuckets.set(userPhone, recent);
+      return true;
+    }
+    recent.push(now);
+    this.rateBuckets.set(userPhone, recent);
+    return false;
+  }
+
   async start() {
     if (this.client) {
       return;
@@ -96,10 +115,7 @@ export class WhatsAppService {
   }
 
   /**
-   * Handle an incoming whatsapp-web.js Message object.
-   * Exposed as a method for direct unit/integration testing with mocked messages.
-   *
-   * @param {object} msg
+   * Handle an incoming whatsapp-web.js Message object (text, image, audio/ptt).
    */
   async handleRawMessage(msg) {
     if (!msg || msg.fromMe || msg.isStatus || msg.from === 'status@broadcast') {
@@ -114,7 +130,6 @@ export class WhatsAppService {
       return { ignored: true, reason: 'group_or_broadcast' };
     }
 
-    // Resolve actual E.164 phone number through WhatsApp contact API
     const userPhone = await this.resolveSenderPhone(msg);
     if (!userPhone) {
       console.warn(
@@ -123,7 +138,6 @@ export class WhatsAppService {
       return { ignored: true, reason: 'unresolved_phone' };
     }
 
-    // Enforce demo allowlist before any AI or persistence work
     if (
       this.config.demoMode &&
       !this.config.whatsapp.allowedNumbers.includes(userPhone)
@@ -132,38 +146,54 @@ export class WhatsAppService {
       return { ignored: true, reason: 'not_allowlisted' };
     }
 
+    if (this.#isRateLimited(userPhone)) {
+      console.warn(`[WhatsApp] Rate-limited sender ${redactPhone(userPhone)}.`);
+      return { ignored: true, reason: 'rate_limited' };
+    }
+
     const chatId = msg.from;
     const whatsappMessageId = msg.id?._serialized || msg.id?.id || null;
+    const maxImageBytes = this.config.maxImageBytes ?? this.config.maxMediaBytes ?? 2 * 1024 * 1024;
+    const maxAudioBytes = this.config.maxAudioBytes ?? 10 * 1024 * 1024;
 
     return this.queue.enqueue(userPhone, async () => {
       let imageAttachment = null;
+      let audioAttachment = null;
       let unsupportedAttachment = false;
+      let mediaErrorMessage = null;
       let mediaType = null;
 
       if (msg.hasMedia) {
-        if (msg.type === 'image') {
+        const msgType = msg.type;
+        if (msgType === 'image') {
           const media = await msg.downloadMedia();
-          if (media && ALLOWED_IMAGE_MIMES.has(media.mimetype)) {
-            const byteSize = Buffer.byteLength(media.data || '', 'base64');
-            if (byteSize <= this.config.maxMediaBytes) {
-              imageAttachment = {
-                mimeType: media.mimetype,
-                base64Data: media.data,
-              };
-              mediaType = media.mimetype;
-            } else {
-              unsupportedAttachment = true;
-              mediaType = `${media.mimetype} (oversized)`;
-            }
+          const buf = decodeBase64Strict(media?.data);
+          const check = validateImageBuffer(buf, media?.mimetype, maxImageBytes);
+          if (check.valid) {
+            imageAttachment = { mimeType: check.mimeType, buffer: buf };
+            mediaType = check.mimeType;
           } else {
             unsupportedAttachment = true;
-            mediaType = media?.mimetype || msg.type;
+            mediaErrorMessage = check.message;
+            mediaType = `${baseMimeType(media?.mimetype) || 'image'} (${check.reason})`;
+          }
+        } else if (msgType === 'ptt' || msgType === 'audio') {
+          const media = await msg.downloadMedia();
+          const buf = decodeBase64Strict(media?.data);
+          const check = validateAudioBuffer(buf, media?.mimetype, maxAudioBytes);
+          if (check.valid) {
+            audioAttachment = { mimeType: check.mimeType, buffer: buf };
+            mediaType = check.mimeType;
+          } else {
+            unsupportedAttachment = true;
+            mediaErrorMessage = check.message;
+            mediaType = `${baseMimeType(media?.mimetype) || msgType} (${check.reason})`;
           }
         } else {
           unsupportedAttachment = true;
-          mediaType = msg.type || 'unknown_media';
+          mediaType = msgType || 'unknown_media';
         }
-      } else if (msg.type && msg.type !== 'chat' && msg.type !== 'image') {
+      } else if (msg.type && msg.type !== 'chat' && msg.type !== 'image' && msg.type !== 'ptt' && msg.type !== 'audio') {
         unsupportedAttachment = true;
         mediaType = msg.type;
       }
@@ -173,9 +203,12 @@ export class WhatsAppService {
         chatId,
         whatsappMessageId,
         text: msg.body || '',
+        messageType: msg.type || 'chat',
         mediaType,
         imageAttachment,
+        audioAttachment,
         unsupportedAttachment,
+        mediaErrorMessage,
         messageTimestamp: msg.timestamp ? new Date(msg.timestamp * 1000) : new Date(),
       });
 
@@ -183,18 +216,11 @@ export class WhatsAppService {
         return result;
       }
 
-      await this.sendReplyWithRetry(msg, result.replyText, result.outboundMessage);
+      await this.sendReplyWithRetry(msg, result.replyText, result.outboundMessage, result.pdfAttachment);
       return result;
     });
   }
 
-  /**
-   * Resolve sender phone number using msg.getContact().
-   * Never assumes msg.from is a phone number when it may be a linked ID (@lid).
-   *
-   * @param {object} msg
-   * @returns {Promise<string|null>}
-   */
   async resolveSenderPhone(msg) {
     try {
       const contact = typeof msg.getContact === 'function' ? await msg.getContact() : null;
@@ -210,7 +236,6 @@ export class WhatsAppService {
       return null;
     }
 
-    // Fallback only if msg.from is explicitly a @c.us JID (never @lid)
     if (typeof msg.from === 'string' && msg.from.endsWith('@c.us')) {
       return normalizePhoneNumber(msg.from);
     }
@@ -218,15 +243,7 @@ export class WhatsAppService {
     return null;
   }
 
-  /**
-   * Send reply via msg.reply() with bounded retry and delivery tracking.
-   * Avoids duplicate outbound replies if already marked SENT.
-   *
-   * @param {object} msg
-   * @param {string} replyText
-   * @param {import('mongoose').Document} outboundMessage
-   */
-  async sendReplyWithRetry(msg, replyText, outboundMessage, maxAttempts = 2) {
+  async sendReplyWithRetry(msg, replyText, outboundMessage, pdfAttachment = null, maxAttempts = 2) {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (outboundMessage.deliveryStatus === 'SENT') {
         return;
@@ -240,6 +257,18 @@ export class WhatsAppService {
             setTimeout(() => reject(new Error('WhatsApp reply timed out')), 15000)
           ),
         ]);
+
+        if (pdfAttachment?.buffer && this.client?.sendMessage) {
+          const media = new MessageMedia(
+            pdfAttachment.mimeType || 'application/pdf',
+            pdfAttachment.buffer.toString('base64'),
+            pdfAttachment.fileName || 'fraudsos-draft.pdf'
+          );
+          await this.client.sendMessage(msg.from, media, {
+            caption: `FraudSOS Draft PDF (${pdfAttachment.fileName})`,
+          });
+        }
+
         outboundMessage.deliveryStatus = 'SENT';
         outboundMessage.deliveryError = null;
         await outboundMessage.save();
@@ -252,9 +281,6 @@ export class WhatsAppService {
     }
   }
 
-  /**
-   * Return safe connection readiness metadata (no QR or credentials).
-   */
   getStatus() {
     return {
       initialized: this.state.initialized,

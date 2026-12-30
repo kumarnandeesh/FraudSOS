@@ -36,15 +36,77 @@ const messageSchema = new mongoose.Schema(
       enum: ['INBOUND', 'OUTBOUND'],
       required: true,
     },
+    messageType: {
+      type: String,
+      enum: ['text', 'image', 'audio', 'ptt', 'unsupported', 'system', null],
+      default: 'text',
+    },
     text: {
       type: String,
       default: '',
       maxlength: 10000,
     },
+    originalTranscript: {
+      type: String,
+      default: null,
+      maxlength: 10000,
+    },
+    normalizedText: {
+      type: String,
+      default: null,
+      maxlength: 10000,
+    },
+    evidenceId: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: 80,
+    },
+    sourceMessageId: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: 200,
+    },
     mediaType: {
       type: String,
       default: null,
       trim: true,
+    },
+    detectedLanguage: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: 20,
+    },
+    provenance: {
+      type: String,
+      enum: ['USER_TEXT', 'IMAGE_OCR', 'AUDIO_TRANSCRIPT', 'SYSTEM', null],
+      default: null,
+    },
+    extractionStatus: {
+      type: String,
+      enum: [
+        'PENDING',
+        'NOT_REQUIRED',
+        'EXTRACTED',
+        'EXTRACTED_UNCERTAIN',
+        'EMPTY_RESULT',
+        'INVALID_MEDIA',
+        'PROVIDER_UNAVAILABLE',
+        'FAILED',
+        null,
+      ],
+      default: 'NOT_REQUIRED',
+    },
+    extractionError: {
+      type: String,
+      default: null,
+      maxlength: 500,
+    },
+    uncertain: {
+      type: Boolean,
+      default: false,
     },
     messageTimestamp: {
       type: Date,

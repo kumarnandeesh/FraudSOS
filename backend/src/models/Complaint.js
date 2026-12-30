@@ -1,12 +1,29 @@
 import mongoose from 'mongoose';
 import { isValidE164 } from '../utils/phone.js';
 
-export const COMPLAINT_STATUSES = Object.freeze(['DRAFT', 'AWAITING_CONFIRMATION', 'CONFIRMED']);
+export const COMPLAINT_STATUSES = Object.freeze([
+  'COLLECTING',
+  'DRAFT',
+  'AWAITING_CONFIRMATION',
+  'CONFIRMED',
+  'PDF_READY',
+]);
+
+export const FRAUD_CATEGORIES = Object.freeze([
+  'job_scam',
+  'impersonation',
+  'phishing',
+  'investment_scam',
+  'unauthorized_transaction',
+  'upi_fraud',
+  'other',
+  'unknown',
+]);
 
 const transactionSchema = new mongoose.Schema(
   {
     /**
-     * Monetary amount stored in integer paise (1 INR = 100 paise)
+     * Monetary amount stored in integer minor units (1 INR = 100 paise)
      * to avoid floating-point precision loss. Null when unknown.
      */
     amountPaise: {
@@ -94,7 +111,7 @@ const transactionSchema = new mongoose.Schema(
     },
     provenance: {
       type: String,
-      enum: ['USER_TEXT', 'SMS_TEXT', 'IMAGE_VISION', 'MANUAL_PATCH', null],
+      enum: ['USER_TEXT', 'SMS_TEXT', 'IMAGE_OCR', 'IMAGE_VISION', 'AUDIO_TRANSCRIPT', 'MANUAL_PATCH', null],
       default: null,
     },
     extractionConfidence: {
@@ -111,6 +128,57 @@ const victimDetailsSchema = new mongoose.Schema(
     name: { type: String, default: null, trim: true, maxlength: 120 },
     state: { type: String, default: null, trim: true, maxlength: 80 },
     email: { type: String, default: null, trim: true, lowercase: true, maxlength: 254 },
+    contactPhone: { type: String, default: null, trim: true, maxlength: 30 },
+  },
+  { _id: false }
+);
+
+const suspectDetailsSchema = new mongoose.Schema(
+  {
+    phone: { type: String, default: null, trim: true, maxlength: 40 },
+    email: { type: String, default: null, trim: true, lowercase: true, maxlength: 254 },
+    url: { type: String, default: null, trim: true, maxlength: 500 },
+    platform: { type: String, default: null, trim: true, maxlength: 120 },
+  },
+  { _id: false }
+);
+
+const evidenceItemSchema = new mongoose.Schema(
+  {
+    evidenceId: { type: String, required: true, trim: true },
+    sourceMessageId: { type: String, default: null, trim: true },
+    type: { type: String, enum: ['text', 'image', 'audio', 'ptt'], required: true },
+    provenance: { type: String, required: true },
+    extractionStatus: { type: String, required: true },
+    excerpt: { type: String, default: '', maxlength: 1000 },
+    detectedLanguage: { type: String, default: null },
+    uncertain: { type: Boolean, default: false },
+    capturedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const conflictSchema = new mongoose.Schema(
+  {
+    field: { type: String, required: true },
+    existingValue: { type: mongoose.Schema.Types.Mixed, default: null },
+    proposedValue: { type: mongoose.Schema.Types.Mixed, default: null },
+    sourceMessageId: { type: String, default: null },
+    detectedAt: { type: Date, default: Date.now },
+    resolved: { type: Boolean, default: false },
+  },
+  { _id: false }
+);
+
+const pdfMetadataSchema = new mongoose.Schema(
+  {
+    generatedAt: { type: Date, default: null },
+    fileName: { type: String, default: null },
+    storagePath: { type: String, default: null },
+    sizeBytes: { type: Number, default: null },
+    fontMode: { type: String, default: null },
+    sha256: { type: String, default: null },
+    lastError: { type: String, default: null, maxlength: 500 },
   },
   { _id: false }
 );
@@ -121,7 +189,6 @@ const complaintSchema = new mongoose.Schema(
       type: String,
       required: true,
       unique: true,
-      index: true,
       trim: true,
     },
     userPhone: {
@@ -133,6 +200,11 @@ const complaintSchema = new mongoose.Schema(
         validator: isValidE164,
         message: 'userPhone must be a valid E.164 phone number.',
       },
+    },
+    preferredLanguage: {
+      type: String,
+      enum: ['en', 'te', 'ta', 'hi', 'kn', null],
+      default: null,
     },
     category: {
       type: String,
@@ -154,6 +226,31 @@ const complaintSchema = new mongoose.Schema(
       type: transactionSchema,
       default: () => ({}),
     },
+    suspectDetails: {
+      type: suspectDetailsSchema,
+      default: () => ({}),
+    },
+    evidence: {
+      type: [evidenceItemSchema],
+      default: [],
+    },
+    fieldProvenance: {
+      type: Map,
+      of: String,
+      default: () => ({}),
+    },
+    uncertainFields: {
+      type: [String],
+      default: [],
+    },
+    unknownFields: {
+      type: [String],
+      default: [],
+    },
+    conflicts: {
+      type: [conflictSchema],
+      default: [],
+    },
     missingFields: {
       type: [String],
       default: [],
@@ -161,9 +258,24 @@ const complaintSchema = new mongoose.Schema(
     status: {
       type: String,
       enum: COMPLAINT_STATUSES,
-      default: 'DRAFT',
+      default: 'COLLECTING',
       required: true,
       index: true,
+    },
+    draftRevision: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
+    confirmedRevision: {
+      type: Number,
+      default: null,
+    },
+    idempotencyKey: {
+      type: String,
+      sparse: true,
+      unique: true,
+      trim: true,
     },
     consentAt: {
       type: Date,
@@ -172,6 +284,10 @@ const complaintSchema = new mongoose.Schema(
     confirmedAt: {
       type: Date,
       default: null,
+    },
+    pdf: {
+      type: pdfMetadataSchema,
+      default: () => ({}),
     },
   },
   {

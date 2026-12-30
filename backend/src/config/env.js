@@ -3,6 +3,12 @@ import { normalizePhoneNumber } from '../utils/phone.js';
 
 dotenv.config();
 
+export const DEFAULT_MODELS = Object.freeze({
+  ocr: 'qwen/qwen3.8-27b',
+  stt: 'whisper-large-v3',
+  agent: 'openai/gpt-oss-120b',
+});
+
 /**
  * Parse a boolean environment variable.
  * @param {string|undefined} value
@@ -18,14 +24,8 @@ function parseBoolean(value, defaultValue) {
 
 /**
  * Parse and validate an integer environment variable.
- * @param {string|undefined} value
- * @param {number} defaultValue
- * @param {string} name
- * @param {number} min
- * @param {number} max
- * @returns {number}
  */
-function parsePositiveInt(value, defaultValue, name, min = 1, max = Number.MAX_SAFE_INTEGER) {
+function parseIntInRange(value, defaultValue, name, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (value === undefined || value === '') {
     return defaultValue;
   }
@@ -38,8 +38,6 @@ function parsePositiveInt(value, defaultValue, name, min = 1, max = Number.MAX_S
 
 /**
  * Parse and validate comma-separated E.164 allowlist numbers.
- * @param {string|undefined} rawList
- * @returns {string[]}
  */
 function parseAllowedNumbers(rawList) {
   if (!rawList || !rawList.trim()) {
@@ -72,19 +70,20 @@ function parseAllowedNumbers(rawList) {
 
 /**
  * Load and validate runtime configuration from an environment object.
- * Fails fast with actionable error messages when required settings are missing.
+ * Missing GROQ_API_KEY triggers a clear degraded state (does not invent responses).
  *
  * @param {Record<string, string|undefined>} env
  */
 export function loadConfig(env = process.env) {
   const errors = [];
+  const warnings = [];
 
   const nodeEnv = (env.NODE_ENV || 'development').trim();
   const demoMode = parseBoolean(env.DEMO_MODE, true);
 
   let port = 5000;
   try {
-    port = parsePositiveInt(env.PORT, 5000, 'PORT', 1, 65535);
+    port = parseIntInRange(env.PORT, 5000, 'PORT', 1, 65535);
   } catch (err) {
     errors.push(err.message);
   }
@@ -95,25 +94,75 @@ export function loadConfig(env = process.env) {
   }
 
   const groqApiKey = (env.GROQ_API_KEY || '').trim();
+  const enableAiExplicit = env.ENABLE_AI_PROCESSING;
+  const enableAiProcessing =
+    enableAiExplicit !== undefined && enableAiExplicit !== ''
+      ? parseBoolean(enableAiExplicit, false)
+      : Boolean(groqApiKey);
+
   if (!groqApiKey) {
-    errors.push('GROQ_API_KEY is required. Obtain an API key from your AI provider and set it in backend/.env.');
+    warnings.push(
+      'GROQ_API_KEY is not set. AI OCR, speech transcription, and intake extraction will run in degraded mode (drafts preserved without fabricated replies).'
+    );
   }
 
   const aiBaseUrl = (env.AI_BASE_URL || 'https://api.groq.com/openai/v1').trim();
-  if (!aiBaseUrl) {
-    errors.push('AI_BASE_URL must be a non-empty URL.');
+  const ocrModel = (env.GROQ_OCR_MODEL || env.AI_VISION_MODEL || DEFAULT_MODELS.ocr).trim();
+  const sttModel = (env.GROQ_STT_MODEL || DEFAULT_MODELS.stt).trim();
+  const agentModel = (env.GROQ_AGENT_MODEL || env.AI_MODEL || DEFAULT_MODELS.agent).trim();
+  const agentFallbackModel = (env.GROQ_AGENT_FALLBACK_MODEL || '').trim() || null;
+
+  let aiTimeoutMs = 20000;
+  try {
+    aiTimeoutMs = parseIntInRange(
+      env.AI_REQUEST_TIMEOUT_MS ?? env.AI_TIMEOUT_MS,
+      20000,
+      'AI_REQUEST_TIMEOUT_MS',
+      1000,
+      120000
+    );
+  } catch (err) {
+    errors.push(err.message);
   }
 
-  const aiModel = (env.AI_MODEL || '').trim();
-  if (!aiModel) {
-    errors.push('AI_MODEL is required. Set a supported model ID in backend/.env (do not leave blank).');
+  let aiMaxRetries = 2;
+  try {
+    aiMaxRetries = parseIntInRange(env.AI_MAX_RETRIES, 2, 'AI_MAX_RETRIES', 0, 5);
+  } catch (err) {
+    errors.push(err.message);
   }
 
-  const aiVisionModel = (env.AI_VISION_MODEL || '').trim() || null;
+  let maxImageBytes = 2 * 1024 * 1024;
+  try {
+    maxImageBytes = parseIntInRange(
+      env.MAX_IMAGE_BYTES ?? env.MAX_MEDIA_BYTES,
+      2 * 1024 * 1024,
+      'MAX_IMAGE_BYTES',
+      1024,
+      20 * 1024 * 1024
+    );
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  let maxAudioBytes = 10 * 1024 * 1024;
+  try {
+    maxAudioBytes = parseIntInRange(
+      env.MAX_AUDIO_BYTES,
+      10 * 1024 * 1024,
+      'MAX_AUDIO_BYTES',
+      1024,
+      25 * 1024 * 1024
+    );
+  } catch (err) {
+    errors.push(err.message);
+  }
 
   const apiAdminToken = (env.API_ADMIN_TOKEN || '').trim();
   if (!apiAdminToken) {
-    errors.push('API_ADMIN_TOKEN is required. Generate a strong random token (e.g. openssl rand -hex 32) in backend/.env.');
+    errors.push(
+      'API_ADMIN_TOKEN is required. Generate a strong random token (e.g. openssl rand -hex 32) in backend/.env.'
+    );
   } else if (apiAdminToken.length < 16) {
     errors.push('API_ADMIN_TOKEN is too short. Use at least 16 characters for the admin bearer token.');
   }
@@ -136,20 +185,6 @@ export function loadConfig(env = process.env) {
     .map((o) => o.trim())
     .filter(Boolean);
 
-  let aiTimeoutMs = 30000;
-  try {
-    aiTimeoutMs = parsePositiveInt(env.AI_TIMEOUT_MS, 30000, 'AI_TIMEOUT_MS', 1000, 120000);
-  } catch (err) {
-    errors.push(err.message);
-  }
-
-  let maxMediaBytes = 5 * 1024 * 1024;
-  try {
-    maxMediaBytes = parsePositiveInt(env.MAX_MEDIA_BYTES, 5 * 1024 * 1024, 'MAX_MEDIA_BYTES', 1024, 20 * 1024 * 1024);
-  } catch (err) {
-    errors.push(err.message);
-  }
-
   if (errors.length > 0) {
     const err = new Error(`Configuration validation failed:\n- ${errors.join('\n- ')}`);
     err.code = 'CONFIG_VALIDATION_ERROR';
@@ -161,21 +196,33 @@ export function loadConfig(env = process.env) {
     nodeEnv,
     port,
     demoMode,
+    enableAiProcessing,
     mongodbUri,
-    ai: {
+    ai: Object.freeze({
       apiKey: groqApiKey,
+      hasApiKey: Boolean(groqApiKey),
       baseUrl: aiBaseUrl,
-      model: aiModel,
-      visionModel: aiVisionModel,
+      // Keep legacy aliases for existing code paths
+      model: agentModel,
+      visionModel: ocrModel,
+      ocrModel,
+      sttModel,
+      agentModel,
+      agentFallbackModel,
       timeoutMs: aiTimeoutMs,
-    },
+      maxRetries: aiMaxRetries,
+    }),
     apiAdminToken,
-    whatsapp: {
+    whatsapp: Object.freeze({
       clientId: (env.WHATSAPP_CLIENT_ID || 'fraudsos').trim(),
       authPath: (env.WHATSAPP_AUTH_PATH || './.wwebjs_auth').trim(),
       allowedNumbers: whatsappAllowedNumbers,
-    },
+    }),
+    pdfStorageDir: (env.PDF_STORAGE_DIR || './.generated_pdfs').trim(),
     corsOrigins,
-    maxMediaBytes,
+    maxImageBytes,
+    maxAudioBytes,
+    maxMediaBytes: maxImageBytes,
+    warnings: Object.freeze(warnings),
   });
 }
